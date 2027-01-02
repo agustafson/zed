@@ -1,0 +1,103 @@
+name: mac_test_build
+on:
+  push:
+    branches: [tmp/mac-test-build-8169e4c]
+permissions:
+  contents: read
+env:
+  SOURCE: 8169e4cb2321524a7066c96670dd25f540f94cdc
+  TAG: test-build-whitespace-8169e4c
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-26, target: aarch64-apple-darwin, arch: aarch64, name: apple-silicon }
+          - { runner: macos-26-intel, target: x86_64-apple-darwin, arch: x86_64, name: intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          xcrun simctl runtime delete all || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Caches ~/Library/Android
+          df -h /
+      - name: Metal compiler
+        run: xcrun metal -v || xcodebuild -downloadComponent MetalToolchain
+      - name: Bundle with an ad-hoc signature
+        run: ./script/bundle-mac ${{ matrix.target }}
+      - name: Check signature and checksum
+        run: |
+          cd target/${{ matrix.target }}/release
+          dmg=zed-dev-whitespace-8169e4c-${{ matrix.name }}.dmg
+          mv Zed-${{ matrix.arch }}.dmg "$dmg"
+          codesign --verify --deep --strict "dmg/Zed Dev.app"
+          codesign -dv "dmg/Zed Dev.app"
+          shasum -a 256 "$dmg" > "$dmg.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zed-${{ matrix.name }}
+          path: target/${{ matrix.target }}/release/zed-dev-whitespace-*.dmg*
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" *.dmg *.sha256 --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE" --prerelease \
+            --title "Whitespace diff mode test build (8169e4c)" \
+            --notes "Unofficial test build of Zed at $SOURCE (the whitespace diff mode change), as Zed Dev. Ad-hoc signed and not notarised, so macOS blocks the first open until you allow it under System Settings, Privacy & Security."
+  verify:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, name: apple-silicon }
+          - { runner: macos-26-intel, name: intel }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Open the downloaded copy
+        run: |
+          dmg=zed-dev-whitespace-8169e4c-${{ matrix.name }}.dmg
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          curl -fsSLO "$base/$dmg"
+          curl -fsSLO "$base/$dmg.sha256"
+          shasum -a 256 -c "$dmg.sha256"
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$dmg"
+          yes | PAGER=cat hdiutil attach "$dmg" -nobrowse -mountpoint "$PWD/volume" >/dev/null
+          ditto "volume/Zed Dev.app" "Zed Dev.app"
+          hdiutil detach volume
+          xattr -l "Zed Dev.app" || true
+          spctl --assess --type execute -vv "Zed Dev.app" || echo "Gatekeeper rejects it, as expected without notarisation"
+          xattr -dr com.apple.quarantine "Zed Dev.app"
+          "Zed Dev.app/Contents/MacOS/zed" --user-data-dir "$PWD/data" > zed.log 2>&1 &
+          pid=$!
+          sleep 60
+          screencapture -x screen.png || true
+          cat zed.log data/logs/*.log 2>/dev/null | tee all.log
+          kill -0 "$pid"
+          if grep -i panic all.log; then exit 1; fi
+          kill "$pid"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: opened-${{ matrix.name }}
+          path: |
+            screen.png
+            all.log
